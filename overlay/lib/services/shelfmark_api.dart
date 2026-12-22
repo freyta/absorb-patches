@@ -11,6 +11,8 @@ class ShelfmarkException implements Exception {
       : 'Shelfmark error $status: ${body.length > 200 ? body.substring(0, 200) : body}';
 }
 
+/// Talks to the /api/shelfmark/* routes added to the Audiobookshelf server.
+/// Reuses ApiService's own auth, so token refresh and custom headers apply.
 extension ShelfmarkApi on ApiService {
   Uri _shelfmarkUri(String path, [Map<String, String>? query]) =>
       Uri.parse('$_cleanBaseUrl/api/shelfmark$path')
@@ -27,7 +29,7 @@ extension ShelfmarkApi on ApiService {
   /// Full URL for a path the Shelfmark routes returned (e.g. a cover).
   String shelfmarkUrl(String path) => '$_cleanBaseUrl$path';
 
-  /// False on BookOrbit servers or when the allowlist doesn't include this user.
+  /// False on BookOrbit servers, or when the server's allowlist excludes this user.
   Future<bool> shelfmarkCanDownload() async {
     if (isBookOrbit) return false;
     try {
