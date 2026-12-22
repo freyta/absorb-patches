@@ -1,0 +1,22 @@
+                // ── Find a book (Shelfmark) ──
+                if (auth.apiService != null && !auth.isBookOrbit)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                    child: Card(
+                      elevation: 0,
+                      color: cs.surfaceContainerHigh,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      child: ListTile(
+                        leading: Icon(Icons.travel_explore_rounded, color: cs.onSurfaceVariant),
+                        title: const Text('Find a book'),
+                        titleTextStyle: settingsRowTitleStyle(context),
+                        subtitle: Text('Search Shelfmark and request downloads',
+                          style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
+                        trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                        onTap: () => Navigator.push(context,
+                          MaterialPageRoute(builder: (_) => ShelfmarkScreen(api: auth.apiService!))),
+                      ),
+                    ),
+                  ),
+
