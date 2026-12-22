@@ -1,0 +1,128 @@
+name: Build patched Absorb
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (blank = latest)'
+        required: false
+      force:
+        description: 'Rebuild even if already built'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: pounat/absorb
+  INCLUDE_PRERELEASE: 'false'            # set 'true' to track alpha builds
+  APP_ID: com.freyta.absorbshelfmark     # installs next to the original app
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find upstream release
+        id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.tag }}
+          IN_FORCE: ${{ inputs.force }}
+        run: |
+          if [ -n "$IN_TAG" ]; then
+            TAG="$IN_TAG"
+          elif [ "$INCLUDE_PRERELEASE" = "true" ]; then
+            TAG=$(gh api "repos/$UPSTREAM/releases" --jq '[.[] | select(.draft==false)][0].tag_name')
+          else
+            TAG=$(gh api "repos/$UPSTREAM/releases/latest" --jq '.tag_name')
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if gh release view "shelfmark-$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$IN_FORCE" != "true" ]; then
+            echo "Already built $TAG"; echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out upstream
+        if: steps.up.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.up.outputs.tag }}
+          path: upstream
+
+      - name: Apply overlay and patches
+        if: steps.up.outputs.skip != 'true'
+        run: |
+          cp -r overlay/. upstream/
+          for p in patches/*.patch; do
+            [ -e "$p" ] || continue
+            echo "Applying $p"
+            git -C upstream apply --check "../$p"
+            git -C upstream apply "../$p"
+          done
+
+      - name: Change application ID
+        if: steps.up.outputs.skip != 'true'
+        run: |
+          cd upstream/android/app
+          for f in build.gradle build.gradle.kts; do
+            [ -f "$f" ] && sed -i -E "s/(applicationId\s*=?\s*)\"[^\"]+\"/\1\"$APP_ID\"/" "$f"
+          done
+          grep -rn "applicationId" build.gradle* || true
+
+      - name: Flutter version
+        if: steps.up.outputs.skip != 'true'
+        id: fv
+        run: |
+          V=$(tr -d '[:space:]' < upstream/.flutter-version || true)
+          echo "v=${V#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        if: steps.up.outputs.skip != 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        if: steps.up.outputs.skip != 'true'
+        with:
+          flutter-version: ${{ steps.fv.outputs.v }}
+          channel: stable
+          cache: true
+
+      - name: Build APK
+        if: steps.up.outputs.skip != 'true'
+        working-directory: upstream
+        run: |
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+
+      - name: Sign
+        if: steps.up.outputs.skip != 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/ks.jks"
+          IN=upstream/build/app/outputs/flutter-apk/app-release.apk
+          "$BT/zipalign" -p -f 4 "$IN" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/ks.jks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KS_PASS --out "absorb-shelfmark-${{ steps.up.outputs.tag }}.apk" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify "absorb-shelfmark-${{ steps.up.outputs.tag }}.apk"
+
+      - name: Publish release
+        if: steps.up.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.up.outputs.tag }}"
+          gh release create "shelfmark-$TAG" "absorb-shelfmark-$TAG.apk" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Absorb $TAG + Shelfmark" \
+            --notes "Built from upstream $UPSTREAM@$TAG with the Shelfmark screen."
