@@ -4,11 +4,17 @@ name: Build Absorb + Shelfmark
 # screen onto it, builds the dev-flavor APK and publishes it as a release in
 # THIS repo.
 #
-# Scheduled runs build the main app (net.freyta.absorb, label "Absorb+").
-# For a second side-by-side install, run the workflow by hand with a "variant"
-# (e.g. "test"): that builds net.freyta.absorb.test, labelled "Absorb+ test".
+# Two apps that install side by side:
+#   main  net.freyta.absorb       "Absorb+"       scheduled runs / manual run with no variant
+#   test  net.freyta.absorb.test  "Absorb+ test"  every push to main (and manual run with variant "test")
+# Other variant names (letters/digits) work too and give further separate installs.
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'server/**'
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
@@ -28,6 +34,12 @@ on:
 
 permissions:
   contents: write
+
+# A newer push replaces an older push build still running; scheduled and
+# manual runs never cancel each other.
+concurrency:
+  group: build-${{ github.event_name == 'push' && 'push' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 env:
   UPSTREAM: pounat/absorb
@@ -49,7 +61,14 @@ jobs:
           IN_TAG: ${{ inputs.tag }}
           IN_VARIANT: ${{ inputs.variant }}
           IN_FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
         run: |
+          # Every push builds the "test" variant and always rebuilds
+          if [ "$EVENT" = "push" ]; then
+            IN_VARIANT=test
+            IN_FORCE=true
+          fi
+
           if [ -n "$IN_TAG" ]; then
             TAG="$IN_TAG"
           elif [ "$INCLUDE_PRERELEASE" = "true" ]; then
@@ -190,5 +209,5 @@ jobs:
           gh release create "$REL" "$APK" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Absorb $TAG + Shelfmark ($APP_ID)" \
-            --notes "Built from $UPSTREAM@$TAG with the Shelfmark search screen. Application ID: $APP_ID" \
+            --notes "Built from $UPSTREAM@$TAG with the Shelfmark search screen. Application ID: $APP_ID. Patch repo commit: ${GITHUB_SHA::7}" \
             ${VARIANT:+--prerelease}
