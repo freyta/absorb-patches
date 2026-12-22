@@ -57,6 +57,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - name: Free disk space
+        run: |
+          # Android + Flutter builds fill the runner's disk. Remove large
+          # preinstalled toolchains this build never uses (keeps Android SDK and Java).
+          echo "Before:"; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell \
+            /usr/local/julia* /opt/microsoft /usr/local/share/chromium 2>/dev/null || true
+          docker system prune -af >/dev/null 2>&1 || true
+          sudo apt-get clean || true
+          echo "After:"; df -h /
+
       - uses: actions/checkout@v5
 
       - name: Plan the build
@@ -196,6 +208,10 @@ jobs:
             echo "::warning::Build failed - retrying with Flutter's Gradle/AGP version check skipped"
             flutter build apk $FLAGS --android-skip-build-dependency-validation
           fi
+
+      - name: Disk usage report
+        if: always() && steps.up.outputs.skip != 'true'
+        run: df -h /
 
       - name: Collect APK
         if: steps.up.outputs.skip != 'true'
