@@ -84,18 +84,15 @@ class _ShelfmarkScreenState extends State<ShelfmarkScreen> {
                 final authors = ((b['authors'] as List?) ?? []).join(', ');
                 final cover = b['cover_url'] as String?;
                 return ListTile(
-                  leading: SizedBox(
-                    width: 48,
-                    height: 64,
-                    child: cover == null
-                        ? const Icon(Icons.book)
-                        : Image.network(
-                            widget.api.shelfmarkUrl(cover),
-                            headers: widget.api.mediaHeaders,
-                            fit: BoxFit.cover,
-                            errorBuilder: (_, __, ___) => const Icon(Icons.book),
-                          ),
-                  ),
+                  leading: cover == null
+                      ? const Icon(Icons.book)
+                      : Image.network(
+                          widget.api.shelfmarkUrl(cover),
+                          headers: widget.api.mediaHeaders,
+                          width: 48,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, __, ___) => const Icon(Icons.book),
+                        ),
                   title: Text('${b['title']}'),
                   subtitle: Text('$authors  ${b['publish_year'] ?? ''}'),
                   onTap: () => Navigator.of(context).push(MaterialPageRoute(
@@ -180,9 +177,7 @@ class _ReleasesPageState extends State<_ReleasesPage> {
     return Scaffold(
       appBar: AppBar(title: Text('${widget.book['title']}')),
       body: _error != null
-          ? Center(
-              child: Padding(
-                  padding: const EdgeInsets.all(16), child: Text(_error!)))
+          ? Center(child: Padding(padding: const EdgeInsets.all(16), child: Text(_error!)))
           : rels == null
               ? const Center(child: CircularProgressIndicator())
               : rels.isEmpty

@@ -54,13 +54,13 @@ jobs:
           ref: ${{ steps.up.outputs.tag }}
           path: upstream
 
-      - name: Apply overlay and patches
+      - name: Apply overlay and tweaks
         if: steps.up.outputs.skip != 'true'
         run: |
           cp -r overlay/. upstream/
+          bash scripts/apply.sh upstream
           for p in patches/*.patch; do
             [ -e "$p" ] || continue
-            echo "Applying $p"
             git -C upstream apply --check "../$p"
             git -C upstream apply "../$p"
           done
