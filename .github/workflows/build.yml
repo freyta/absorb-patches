@@ -1,8 +1,12 @@
 name: Build Absorb + Shelfmark
 
 # Polls the upstream Absorb repo for a new release, overlays the Shelfmark
-# screen onto it, builds the dev-flavor APK (installs beside stock Absorb) and
-# publishes it as a release in THIS repo.
+# screen onto it, builds the dev-flavor APK and publishes it as a release in
+# THIS repo.
+#
+# Scheduled runs build the main app (net.freyta.absorb, label "Absorb+").
+# For a second side-by-side install, run the workflow by hand with a "variant"
+# (e.g. "test"): that builds net.freyta.absorb.test, labelled "Absorb+ test".
 
 on:
   schedule:
@@ -13,8 +17,12 @@ on:
         description: 'Upstream tag to build (blank = latest)'
         required: false
         default: ''
+      variant:
+        description: 'Side-by-side variant: letters/digits, starting with a letter (blank = main app)'
+        required: false
+        default: ''
       force:
-        description: 'Rebuild even if this tag was already built'
+        description: 'Rebuild even if this tag/variant was already built'
         type: boolean
         default: false
 
@@ -24,7 +32,8 @@ permissions:
 env:
   UPSTREAM: pounat/absorb
   INCLUDE_PRERELEASE: 'false'   # 'true' to also follow upstream pre-releases
-  APP_LABEL: 'Absorb+'          # launcher name of the patched build
+  BASE_ID: net.freyta.absorb
+  BASE_LABEL: 'Absorb+'
 
 jobs:
   build:
@@ -33,11 +42,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Find upstream release
+      - name: Plan the build
         id: up
         env:
           GH_TOKEN: ${{ github.token }}
           IN_TAG: ${{ inputs.tag }}
+          IN_VARIANT: ${{ inputs.variant }}
           IN_FORCE: ${{ inputs.force }}
         run: |
           if [ -n "$IN_TAG" ]; then
@@ -48,9 +58,29 @@ jobs:
             TAG=$(gh api "repos/$UPSTREAM/releases/latest" --jq '.tag_name')
           fi
           [ -n "$TAG" ] && [ "$TAG" != "null" ] || { echo "Could not determine upstream tag"; exit 1; }
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          if gh release view "shelfmark-$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$IN_FORCE" != "true" ]; then
-            echo "Already built $TAG - nothing to do"
+
+          VARIANT=$(echo "$IN_VARIANT" | tr 'A-Z' 'a-z')
+          if [ -n "$VARIANT" ] && ! echo "$VARIANT" | grep -Eq '^[a-z][a-z0-9]*$'; then
+            echo "variant must be letters/digits and start with a letter"; exit 1
+          fi
+
+          APP_ID="$BASE_ID${VARIANT:+.$VARIANT}"
+          LABEL="$BASE_LABEL${VARIANT:+ $VARIANT}"
+          REL="shelfmark-$TAG${VARIANT:+-$VARIANT}"
+          APK="absorb-shelfmark-$TAG${VARIANT:+-$VARIANT}.apk"
+
+          {
+            echo "tag=$TAG"
+            echo "variant=$VARIANT"
+            echo "app_id=$APP_ID"
+            echo "label=$LABEL"
+            echo "rel=$REL"
+            echo "apk=$APK"
+          } >> "$GITHUB_OUTPUT"
+          echo "Plan: upstream $TAG -> $APP_ID ($LABEL), release $REL"
+
+          if gh release view "$REL" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$IN_FORCE" != "true" ]; then
+            echo "Already built $REL - nothing to do"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -68,12 +98,20 @@ jobs:
           cp -r overlay/. upstream/
           bash scripts/apply.sh upstream
 
-      - name: Rename the launcher label
+      - name: Set application ID and label
         if: steps.up.outputs.skip != 'true'
+        env:
+          APP_ID: ${{ steps.up.outputs.app_id }}
+          LABEL: ${{ steps.up.outputs.label }}
         run: |
           F=upstream/android/app/build.gradle.kts
-          grep -q '"Absorb Dev"' "$F" || { echo "dev flavor label not found"; exit 1; }
-          sed -i "s/\"Absorb Dev\"/\"$APP_LABEL\"/" "$F"
+          grep -q 'applicationId = "com.barnabas.absorb"' "$F" || { echo "applicationId line not found"; exit 1; }
+          grep -q 'applicationIdSuffix = ".dev"' "$F" || { echo "dev suffix line not found"; exit 1; }
+          grep -q '"Absorb Dev"' "$F" || { echo "dev label not found"; exit 1; }
+          sed -i "s/applicationId = \"com\.barnabas\.absorb\"/applicationId = \"$APP_ID\"/" "$F"
+          sed -i 's/applicationIdSuffix = "\.dev"/applicationIdSuffix = ""/' "$F"
+          sed -i "s/\"Absorb Dev\"/\"$LABEL\"/" "$F"
+          grep -n 'applicationId\|app_name' "$F"
 
       - uses: actions/setup-java@v5
         if: steps.up.outputs.skip != 'true'
@@ -81,10 +119,23 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Read upstream's Flutter version
+        if: steps.up.outputs.skip != 'true'
+        id: fv
+        run: |
+          # Upstream pins the Flutter it builds with. Newer "stable" releases can
+          # require a newer Gradle than the project uses, so follow the pin.
+          V=""
+          [ -f upstream/.flutter-version ] && V=$(tr -d '[:space:]' < upstream/.flutter-version)
+          V="${V#v}"
+          echo "Flutter version: ${V:-<none, using latest stable>}"
+          echo "v=$V" >> "$GITHUB_OUTPUT"
+
       - uses: subosito/flutter-action@v2
         if: steps.up.outputs.skip != 'true'
         with:
-          channel: stable   # same as upstream's own CI
+          channel: stable
+          flutter-version: ${{ steps.fv.outputs.v }}
           cache: true
 
       - name: Set up Android signing
@@ -114,20 +165,30 @@ jobs:
 
       - name: Collect APK
         if: steps.up.outputs.skip != 'true'
+        env:
+          APK: ${{ steps.up.outputs.apk }}
         run: |
           shopt -s nullglob
           APKS=(upstream/build/app/outputs/apk/dev/release/*.apk)
           [ "${#APKS[@]}" -ge 1 ] || { echo "No APK found"; exit 1; }
-          cp "${APKS[0]}" "absorb-shelfmark-${{ steps.up.outputs.tag }}.apk"
-          ls -l absorb-shelfmark-*.apk
+          cp "${APKS[0]}" "$APK"
+          ls -l "$APK"
 
       - name: Publish release
         if: steps.up.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          REL: ${{ steps.up.outputs.rel }}
+          APK: ${{ steps.up.outputs.apk }}
+          TAG: ${{ steps.up.outputs.tag }}
+          VARIANT: ${{ steps.up.outputs.variant }}
+          APP_ID: ${{ steps.up.outputs.app_id }}
         run: |
-          TAG="${{ steps.up.outputs.tag }}"
-          gh release create "shelfmark-$TAG" "absorb-shelfmark-$TAG.apk" \
+          # Replace an existing release of the same name (force rebuild)
+          gh release delete "$REL" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          # Variant builds are marked pre-release so they never become "latest"
+          gh release create "$REL" "$APK" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Absorb $TAG + Shelfmark" \
-            --notes "Built from $UPSTREAM@$TAG with the Shelfmark search screen."
+            --title "Absorb $TAG + Shelfmark ($APP_ID)" \
+            --notes "Built from $UPSTREAM@$TAG with the Shelfmark search screen. Application ID: $APP_ID" \
+            ${VARIANT:+--prerelease}
