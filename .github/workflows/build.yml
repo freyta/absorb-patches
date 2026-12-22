@@ -31,6 +31,10 @@ on:
         description: 'Rebuild even if this tag/variant was already built'
         type: boolean
         default: false
+      flutter_version:
+        description: 'Flutter version override, e.g. 3.38.x (blank = FLUTTER_OVERRIDE or upstream pin)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -46,6 +50,7 @@ env:
   INCLUDE_PRERELEASE: 'false'   # 'true' to also follow upstream pre-releases
   BASE_ID: net.freyta.absorb
   BASE_LABEL: 'Absorb+'
+  FLUTTER_OVERRIDE: ''          # e.g. '3.38.x' to force a Flutter version for every build
 
 jobs:
   build:
@@ -138,16 +143,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Read upstream's Flutter version
+      - name: Choose Flutter version
         if: steps.up.outputs.skip != 'true'
         id: fv
+        env:
+          IN_FLUTTER: ${{ inputs.flutter_version }}
         run: |
-          # Upstream pins the Flutter it builds with. Newer "stable" releases can
-          # require a newer Gradle than the project uses, so follow the pin.
-          V=""
-          [ -f upstream/.flutter-version ] && V=$(tr -d '[:space:]' < upstream/.flutter-version)
-          V="${V#v}"
-          echo "Flutter version: ${V:-<none, using latest stable>}"
+          # Priority: manual input > FLUTTER_OVERRIDE > upstream's .flutter-version pin
+          PIN=""
+          [ -f upstream/.flutter-version ] && PIN=$(tr -d '[:space:]' < upstream/.flutter-version)
+          V="${IN_FLUTTER:-${FLUTTER_OVERRIDE:-${PIN#v}}}"
+          echo "Upstream pin: ${PIN:-<none>}"
+          echo "Using Flutter: ${V:-<latest stable>}"
+          echo "--- upstream Gradle/AGP/Kotlin:"
+          grep -h distributionUrl upstream/android/gradle/wrapper/gradle-wrapper.properties || true
+          grep -hn 'com.android.application\|org.jetbrains.kotlin.android' upstream/android/settings.gradle* || true
           echo "v=$V" >> "$GITHUB_OUTPUT"
 
       - uses: subosito/flutter-action@v2
@@ -177,10 +187,15 @@ jobs:
         if: steps.up.outputs.skip != 'true'
         working-directory: upstream
         run: |
+          flutter --version
           flutter pub get
           # No GITHUB_BUILD define: that switches on the in-app updater, which
           # would look for upstream releases. Updates come from this repo instead.
-          flutter build apk --release --flavor dev --target-platform android-arm64
+          FLAGS="--release --flavor dev --target-platform android-arm64"
+          if ! flutter build apk $FLAGS; then
+            echo "::warning::Build failed - retrying with Flutter's Gradle/AGP version check skipped"
+            flutter build apk $FLAGS --android-skip-build-dependency-validation
+          fi
 
       - name: Collect APK
         if: steps.up.outputs.skip != 'true'
