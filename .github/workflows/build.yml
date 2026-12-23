@@ -1,0 +1,245 @@
+name: Build Absorb + Shelfmark
+
+# Polls the upstream Absorb repo for a new release, overlays the Shelfmark
+# screen onto it, builds the dev-flavor APK and publishes it as a release in
+# THIS repo.
+#
+# Two apps that install side by side:
+#   main  net.freyta.absorb       "Absorb+"       scheduled runs / manual run with no variant
+#   test  net.freyta.absorb.test  "Absorb+ test"  every push to main (and manual run with variant "test")
+# Other variant names (letters/digits) work too and give further separate installs.
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'server/**'
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (blank = latest)'
+        required: false
+        default: ''
+      variant:
+        description: 'Side-by-side variant: letters/digits, starting with a letter (blank = main app)'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild even if this tag/variant was already built'
+        type: boolean
+        default: false
+      flutter_version:
+        description: 'Flutter version override, e.g. 3.38.x (blank = FLUTTER_OVERRIDE or upstream pin)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+# A newer push replaces an older push build still running; scheduled and
+# manual runs never cancel each other.
+concurrency:
+  group: build-${{ github.event_name == 'push' && 'push' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+env:
+  UPSTREAM: pounat/absorb
+  INCLUDE_PRERELEASE: 'false'   # 'true' to also follow upstream pre-releases
+  BASE_ID: net.freyta.absorb
+  BASE_LABEL: 'Absorb+'
+  FLUTTER_OVERRIDE: ''          # e.g. '3.38.x' to force a Flutter version for every build
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Free disk space
+        run: |
+          echo "Before:"; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell \
+            /usr/local/julia* /opt/microsoft /usr/local/share/chromium 2>/dev/null || true
+          docker system prune -af >/dev/null 2>&1 || true
+          sudo apt-get clean || true
+          echo "After:"; df -h /
+
+      - uses: actions/checkout@v5
+
+      - name: Plan the build
+        id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.tag }}
+          IN_VARIANT: ${{ inputs.variant }}
+          IN_FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "push" ]; then
+            IN_VARIANT=test
+            IN_FORCE=true
+          fi
+
+          if [ -n "$IN_TAG" ]; then
+            TAG="$IN_TAG"
+          elif [ "$INCLUDE_PRERELEASE" = "true" ]; then
+            TAG=$(gh api "repos/$UPSTREAM/releases" --jq '[.[] | select(.draft==false)][0].tag_name')
+          else
+            TAG=$(gh api "repos/$UPSTREAM/releases/latest" --jq '.tag_name')
+          fi
+          [ -n "$TAG" ] && [ "$TAG" != "null" ] || { echo "Could not determine upstream tag"; exit 1; }
+
+          VARIANT=$(echo "$IN_VARIANT" | tr 'A-Z' 'a-z')
+          if [ -n "$VARIANT" ] && ! echo "$VARIANT" | grep -Eq '^[a-z][a-z0-9]*$'; then
+            echo "variant must be letters/digits and start with a letter"; exit 1
+          fi
+
+          APP_ID="$BASE_ID${VARIANT:+.$VARIANT}"
+          LABEL="$BASE_LABEL${VARIANT:+ $VARIANT}"
+          REL="shelfmark-$TAG${VARIANT:+-$VARIANT}"
+          APK="absorb-shelfmark-$TAG${VARIANT:+-$VARIANT}.apk"
+
+          {
+            echo "tag=$TAG"
+            echo "variant=$VARIANT"
+            echo "app_id=$APP_ID"
+            echo "label=$LABEL"
+            echo "rel=$REL"
+            echo "apk=$APK"
+          } >> "$GITHUB_OUTPUT"
+          echo "Plan: upstream $TAG -> $APP_ID ($LABEL), release $REL"
+
+          if gh release view "$REL" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$IN_FORCE" != "true" ]; then
+            echo "Already built $REL - nothing to do"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out upstream
+        if: steps.up.outputs.skip != 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.up.outputs.tag }}
+          path: upstream
+
+      - name: Overlay Shelfmark files and apply edits
+        if: steps.up.outputs.skip != 'true'
+        run: |
+          cp -r overlay/. upstream/
+          bash scripts/apply.sh upstream
+
+      - name: Set application ID and label
+        if: steps.up.outputs.skip != 'true'
+        env:
+          APP_ID: ${{ steps.up.outputs.app_id }}
+          LABEL: ${{ steps.up.outputs.label }}
+        run: |
+          F=upstream/android/app/build.gradle.kts
+          grep -q 'applicationId = "com.barnabas.absorb"' "$F" || { echo "applicationId line not found"; exit 1; }
+          grep -q 'applicationIdSuffix = ".dev"' "$F" || { echo "dev suffix line not found"; exit 1; }
+          grep -q '"Absorb Dev"' "$F" || { echo "dev label not found"; exit 1; }
+          sed -i "s/applicationId = \"com\.barnabas\.absorb\"/applicationId = \"$APP_ID\"/" "$F"
+          sed -i 's/applicationIdSuffix = "\.dev"/applicationIdSuffix = ""/' "$F"
+          sed -i "s/\"Absorb Dev\"/\"$LABEL\"/" "$F"
+          grep -n 'applicationId\|app_name' "$F"
+
+      - uses: actions/setup-java@v5
+        if: steps.up.outputs.skip != 'true'
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Choose Flutter version
+        if: steps.up.outputs.skip != 'true'
+        id: fv
+        env:
+          IN_FLUTTER: ${{ inputs.flutter_version }}
+        run: |
+          PIN=""
+          [ -f upstream/.flutter-version ] && PIN=$(tr -d '[:space:]' < upstream/.flutter-version)
+          V="${IN_FLUTTER:-${FLUTTER_OVERRIDE:-${PIN#v}}}"
+          echo "Upstream pin: ${PIN:-<none>}"
+          echo "Using Flutter: ${V:-<latest stable>}"
+          echo "--- upstream Gradle/AGP/Kotlin:"
+          grep -h distributionUrl upstream/android/gradle/wrapper/gradle-wrapper.properties || true
+          grep -hn 'com.android.application\|org.jetbrains.kotlin.android' upstream/android/settings.gradle* || true
+          echo "v=$V" >> "$GITHUB_OUTPUT"
+
+      - uses: subosito/flutter-action@v2
+        if: steps.up.outputs.skip != 'true'
+        with:
+          channel: stable
+          flutter-version: ${{ steps.fv.outputs.v }}
+          cache: true
+
+      - name: Set up Android signing
+        if: steps.up.outputs.skip != 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          [ -n "$KEYSTORE_B64" ] || { echo "KEYSTORE_B64 secret is not set"; exit 1; }
+          [ -n "$KEYSTORE_PASSWORD" ] || { echo "KEYSTORE_PASSWORD secret is not set"; exit 1; }
+          [ -n "$KEY_ALIAS" ] || { echo "KEY_ALIAS secret is not set"; exit 1; }
+
+          printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/ks.jks"
+          chmod 600 "$RUNNER_TEMP/ks.jks"
+
+          cat > upstream/android/key.properties <<PROPS
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=$RUNNER_TEMP/ks.jks
+          PROPS
+
+      - name: Build APK (dev flavor, arm64)
+        if: steps.up.outputs.skip != 'true'
+        working-directory: upstream
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.daemon=false -Xmx4g -Dorg.gradle.workers.max=2"
+        run: |
+          flutter --version
+          flutter pub get
+          # No GITHUB_BUILD define: that switches on the in-app updater, which
+          # would look for upstream releases. Updates come from this repo instead.
+          FLAGS="--release --flavor dev --target-platform android-arm64 --no-tree-shake-icons"
+          if ! timeout 20m flutter build apk $FLAGS -v; then
+            echo "::warning::Build failed or timed out - retrying with Flutter's Gradle/AGP version check skipped"
+            timeout 20m flutter build apk $FLAGS --android-skip-build-dependency-validation -v
+          fi
+
+      - name: Disk usage report
+        if: always() && steps.up.outputs.skip != 'true'
+        run: df -h /
+
+      - name: Collect APK
+        if: steps.up.outputs.skip != 'true'
+        env:
+          APK: ${{ steps.up.outputs.apk }}
+        run: |
+          shopt -s nullglob
+          APKS=(upstream/build/app/outputs/apk/dev/release/*.apk)
+          [ "${#APKS[@]}" -ge 1 ] || { echo "No APK found"; exit 1; }
+          cp "${APKS[0]}" "$APK"
+          ls -l "$APK"
+
+      - name: Publish release
+        if: steps.up.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL: ${{ steps.up.outputs.rel }}
+          APK: ${{ steps.up.outputs.apk }}
+          TAG: ${{ steps.up.outputs.tag }}
+          VARIANT: ${{ steps.up.outputs.variant }}
+          APP_ID: ${{ steps.up.outputs.app_id }}
+        run: |
+          gh release delete "$REL" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$REL" "$APK" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Absorb $TAG + Shelfmark ($APP_ID)" \
+            --notes "Built from $UPSTREAM@$TAG with the Shelfmark search screen. Application ID: $APP_ID. Patch repo commit: ${GITHUB_SHA::7}" \
+            ${VARIANT:+--prerelease}
