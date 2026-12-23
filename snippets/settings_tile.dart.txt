@@ -9,7 +9,6 @@
                       child: ListTile(
                         leading: Icon(Icons.travel_explore_rounded, color: cs.onSurfaceVariant),
                         title: const Text('Find a book'),
-                        titleTextStyle: settingsRowTitleStyle(context),
                         subtitle: Text('Search Shelfmark and request downloads',
                           style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant)),
                         trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
